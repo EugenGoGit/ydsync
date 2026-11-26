@@ -359,6 +359,17 @@ def ensure_remote_dir(path: str, token: str) -> None:
         logger.info("Создана папка: %s", path)
 
 
+def delete_remote_file(path: str, token: str) -> None:
+    """Удалить файл на Диске (по умолчанию попадает в корзину).
+
+    Используется перед перезаписью в режиме --force: загрузка на свежую
+    позицию проходит без конфликта, а custom_properties не наследуются
+    от старого файла.
+    """
+    api_request("DELETE", "/resources", token, params={"path": path})
+    logger.debug("Удалён облачный файл: %s", path)
+
+
 def sync_folder(
     local_dir: Path,
     disk_path: str,
@@ -468,6 +479,11 @@ def sync_folder(
                     logger.info("[DRY-RUN] would upload: %s -> %s", local_file, disk_file)
                 else:
                     try:
+                        # С --force: сначала удаляем облачный файл, чтобы загрузка
+                        # шла на чистую позицию (без наследования custom_properties)
+                        if force and name in remote_map:
+                            logger.info("Удаляю старую версию: %s", disk_file)
+                            delete_remote_file(disk_file, token)
                         logger.info("Подготавливаю к загрузке: %s", name)
                         file_size = local_file.stat().st_size
                         upload_link = get_upload_link(disk_file, token, file_size)

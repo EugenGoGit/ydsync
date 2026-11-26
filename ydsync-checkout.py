@@ -401,7 +401,7 @@ def sync_folder(
                                 need_download = False
                                 skip_reason = "локальный файл новее облачного"
                                 with stats_lock:
-                                    stats.newer_files.append(name)
+                                    stats.newer_files.append(str(local_file))
                                 logger.debug(
                                     "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
                                     name, skip_reason,
@@ -487,7 +487,7 @@ def sync_folder(
                             with stats_lock:
                                 stats.errors.append(error_msg)
                     else:
-                        stats.orphaned_files.append(str(rel_path).replace(os.sep, "/"))
+                        stats.orphaned_files.append(str(local_item))
                         logger.debug("Найден локальный файл без удалённого аналога: %s", rel_path)
         except OSError as e:
             logger.warning("Не удалось проверить локальную папку %s: %s", local_dir, e)

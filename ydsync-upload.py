@@ -441,7 +441,7 @@ def sync_folder(
                                 need_upload = False
                                 skip_reason = "удалённый файл новее или равен локальному"
                                 with stats_lock:
-                                    stats.newer_files.append(name)
+                                    stats.newer_files.append(disk_file)
                                 logger.debug(
                                     "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
                                     name, skip_reason,
@@ -516,10 +516,10 @@ def sync_folder(
         local_names = {item.name for item in local_items}
         for remote_name, remote_item in remote_map.items():
             if remote_name not in local_names and remote_item["type"] != "dir":
+                disk_full = f"{disk_path}/{remote_name}" if disk_path != "/" else f"/{remote_name}"
                 remote_path = remote_item.get("_links", {}).get("self", "")
                 if force:
                     try:
-                        disk_full = f"{disk_path}/{remote_name}" if disk_path != "/" else f"/{remote_name}"
                         logger.info("Удаляю сироту: %s", disk_full)
                         api_request(
                             "DELETE",
@@ -533,7 +533,7 @@ def sync_folder(
                         with stats_lock:
                             stats.errors.append(error_msg)
                 else:
-                    stats.orphaned_files.append(remote_name)
+                    stats.orphaned_files.append(disk_full)
                     logger.debug("Найден удалённый файл без локального аналога: %s", remote_name)
 
 

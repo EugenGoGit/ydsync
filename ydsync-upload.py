@@ -209,49 +209,52 @@ def get_upload_link(path: str, token: str, content_length: int,
     return href
 
 
-def upload_file(url: str, local_file: Path, token: str) -> None:
-    """Загрузить файл по URL."""
-    req = urllib.request.Request(url, method="PUT")
+def upload_file_streaming(url: str, local_file: Path, token: str,
+                          progress_cb=None) -> None:
+    """Загрузить файл по URL потоково, не читая его целиком в память.
+
+    progress_cb — необязательный колбэк (sent_bytes, total_bytes), вызывается
+    примерно каждые 10 МБ. Использует wrapper над файловым объектом, чтобы
+    urllib передавал данные с диска по частям (реальный streaming).
+    """
+
+    class _FileReader:
+        """Обёртка, отдающая файл по частям и считающая отправленные байты."""
+
+        def __init__(self, path: Path):
+            self._f = open(path, "rb")
+            self.total = os.fstat(self._f.fileno()).st_size
+            self.sent = 0
+
+        def read(self, size: int = -1) -> bytes:
+            chunk = self._f.read(size)
+            self.sent += len(chunk)
+            if progress_cb is not None:
+                try:
+                    progress_cb(self.sent, self.total)
+                except Exception:
+                    pass  # прогресс не должен ломать загрузку
+            return chunk
+
+        def __len__(self) -> int:
+            return self.total
+
+        def close(self) -> None:
+            self._f.close()
+
+    reader = _FileReader(local_file)
+    req = urllib.request.Request(url, method="PUT", data=reader)
     req.add_header("Authorization", f"OAuth {token}")
-
-    file_size = local_file.stat().st_size
-    chunk_size = 1024 * 1024  # 1 МБ
-    total = 0
+    req.add_header("Content-Length", str(reader.total))
 
     try:
-        with open(local_file, "rb") as f:
-            while True:
-                chunk = f.read(chunk_size)
-                if not chunk:
-                    break
-                req.data = chunk if total == 0 else None
-                if total > 0:
-                    # Для больших файлов используем потоковую загрузку
-                    pass
-                total += len(chunk)
-
-                # Вывожу прогресс для больших файлов
-                if total % (chunk_size * 10) == 0:
-                    pct = (total / file_size) * 100
-                    logger.debug(
-                        "  Прогресс %s: %s / %s (%.1f%%)",
-                        local_file.name,
-                        format_size(total),
-                        format_size(file_size),
-                        pct,
-                    )
-
-        # Перезапускаем запрос с полными данными
-        req = urllib.request.Request(url, method="PUT", data=local_file.read_bytes())
-        req.add_header("Authorization", f"OAuth {token}")
-
         with urllib.request.urlopen(req) as resp:
             logger.info(
                 "Файл загружен: %s (%s)",
-                local_file, format_size(file_size),
+                local_file, format_size(reader.total),
             )
         with stats_lock:
-            stats.bytes_uploaded += file_size
+            stats.bytes_uploaded += reader.total
 
     except urllib.error.HTTPError as e:
         error_body = e.read().decode("utf-8", errors="replace")
@@ -278,53 +281,8 @@ def upload_file(url: str, local_file: Path, token: str) -> None:
         raise RuntimeError(
             f"Ошибка чтения файла {local_file}: {e.strerror} (errno={e.errno})"
         ) from e
-
-
-def upload_file_streaming(url: str, local_file: Path, token: str) -> None:
-    """Загрузить файл по URL с потоковой передачей (для больших файлов)."""
-    file_size = local_file.stat().st_size
-
-    try:
-        with open(local_file, "rb") as f:
-            data = f.read()
-
-        req = urllib.request.Request(url, method="PUT", data=data)
-        req.add_header("Authorization", f"OAuth {token}")
-        req.add_header("Content-Length", str(file_size))
-
-        with urllib.request.urlopen(req) as resp:
-            logger.info(
-                "Файл загружен: %s (%s)",
-                local_file, format_size(file_size),
-            )
-        with stats_lock:
-            stats.bytes_uploaded += file_size
-
-    except urllib.error.HTTPError as e:
-        error_body = e.read().decode("utf-8", errors="replace")
-        logger.error(
-            "Ошибка HTTP %d при загрузке %s: %s\n  URL: %s\n  Ответ: %s",
-            e.code, local_file, e.reason, url, error_body,
-        )
-        raise RuntimeError(
-            f"Ошибка загрузки {local_file}: HTTP {e.code} - {e.reason}"
-        ) from e
-    except urllib.error.URLError as e:
-        logger.error(
-            "Ошибка сети при загрузке %s: %s\n  URL: %s",
-            local_file, e.reason, url,
-        )
-        raise RuntimeError(
-            f"Ошибка сети при загрузке {local_file}: {e.reason}"
-        ) from e
-    except OSError as e:
-        logger.error(
-            "Ошибка чтения файла %s: %s\n  Код ошибки: %s",
-            local_file, e.strerror, e.errno,
-        )
-        raise RuntimeError(
-            f"Ошибка чтения файла {local_file}: {e.strerror} (errno={e.errno})"
-        ) from e
+    finally:
+        reader.close()
 
 
 def format_size(size_bytes: int) -> str:
@@ -370,6 +328,36 @@ def delete_remote_file(path: str, token: str) -> None:
     logger.debug("Удалён облачный файл: %s", path)
 
 
+def _upload_task(args) -> None:
+    """Загрузить один файл: удалить старую версию (при --force), получить
+    ссылку, передать файл потоково и сохранить дату в custom_properties.
+
+    Выполняется в потоке пула; ошибки не прерывают синхронизацию.
+    """
+    local_file, token, disk_file, name, file_size, exists_remotely, force = args
+    try:
+        # С --force: сначала удаляем облачный файл, чтобы загрузка
+        # шла на чистую позицию (без наследования custom_properties)
+        if force and exists_remotely:
+            logger.info("Удаляю старую версию: %s", disk_file)
+            delete_remote_file(disk_file, token)
+        logger.info("Подготавливаю к загрузке: %s", name)
+        upload_link = get_upload_link(disk_file, token, file_size)
+        upload_file_streaming(upload_link, local_file, token)
+        # Сохраняем оригинальную дату в custom_properties файла в облаке
+        mtime = local_file.stat().st_mtime
+        remember_remote_mtime(token, disk_file, mtime)
+        with stats_lock:
+            stats.files_uploaded += 1
+        logger.info("✓ Файл загружен: %s", name)
+    except Exception as exc:
+        error_msg = f"Ошибка загрузки {disk_file}: {exc}"
+        logger.error(error_msg, exc_info=True)
+        with stats_lock:
+            stats.files_failed += 1
+            stats.errors.append(error_msg)
+
+
 def sync_folder(
     local_dir: Path,
     disk_path: str,
@@ -378,8 +366,14 @@ def sync_folder(
     verbose: bool,
     max_workers: int = 4,
     force: bool = False,
+    executor: ThreadPoolExecutor | None = None,
 ) -> None:
-    """Рекурсивно синхронизировать локальную папку с Яндекс Диском."""
+    """Рекурсивно синхронизировать локальную папку с Яндекс Диском.
+
+    executor — общий пул потоков на всё дерево папок. Задачи на загрузку
+    отправляются в него по мере обнаружения файлов, поэтому загрузка из
+    разных папок идёт параллельно, без ожидания завершения подпапок.
+    """
     remote_items = list_folder(disk_path, token)
     remote_map = {item["name"]: item for item in remote_items}
 
@@ -414,7 +408,7 @@ def sync_folder(
             else:
                 ensure_remote_dir(disk_sub, token)
 
-            sync_folder(local_sub, disk_sub, token, dry_run, verbose, max_workers, force)
+            sync_folder(local_sub, disk_sub, token, dry_run, verbose, max_workers, force, executor)
         else:
             disk_file = f"{disk_path}/{name}" if disk_path != "/" else f"/{name}"
             local_file = local_item
@@ -489,53 +483,32 @@ def sync_folder(
             if need_upload:
                 if dry_run:
                     logger.info("[DRY-RUN] would upload: %s -> %s", local_file, disk_file)
+                elif executor is not None:
+                    # Общий пул: задачу отдаём сразу, не дожидаясь обхода подпапок
+                    file_size = local_file.stat().st_size
+                    executor.submit(
+                        _upload_task,
+                        (local_file, token, disk_file, name, file_size,
+                         name in remote_map, force),
+                    )
                 else:
-                    try:
-                        # С --force: сначала удаляем облачный файл, чтобы загрузка
-                        # шла на чистую позицию (без наследования custom_properties)
-                        if force and name in remote_map:
-                            logger.info("Удаляю старую версию: %s", disk_file)
-                            delete_remote_file(disk_file, token)
-                        logger.info("Подготавливаю к загрузке: %s", name)
-                        file_size = local_file.stat().st_size
-                        upload_link = get_upload_link(disk_file, token, file_size)
-                        files_to_upload.append(
-                            (upload_link, local_file, token, disk_file, name)
-                        )
-                    except Exception as exc:
-                        error_msg = f"Ошибка получения ссылки {disk_file}: {exc}"
-                        logger.error(error_msg, exc_info=True)
-                        with stats_lock:
-                            stats.files_failed += 1
-                            stats.errors.append(error_msg)
+                    file_size = local_file.stat().st_size
+                    files_to_upload.append(
+                        (local_file, token, disk_file, name, file_size,
+                         name in remote_map, force)
+                    )
             else:
                 logger.info("Пропускаю %s: %s", name, skip_reason)
                 with stats_lock:
                     stats.files_skipped += 1
 
-    # Параллельная загрузка файлов
+    # Пул для текущей папки — только когда общий executor не передан
+    # (например, при одиночном вызове sync_folder без обхода дерева)
     if files_to_upload and not dry_run:
         logger.info("Загружаю %d файлов (%d потоков)...", len(files_to_upload), max_workers)
 
-        def _upload_task(args):
-            upload_link, local_file, token, disk_file, name = args
-            try:
-                upload_file_streaming(upload_link, local_file, token)
-                # Сохраняем оригинальную дату в custom_properties файла в облаке
-                mtime = local_file.stat().st_mtime
-                remember_remote_mtime(token, disk_file, mtime)
-                with stats_lock:
-                    stats.files_uploaded += 1
-                logger.info("✓ Файл загружен: %s", name)
-            except Exception as exc:
-                error_msg = f"Ошибка загрузки {disk_file}: {exc}"
-                logger.error(error_msg, exc_info=True)
-                with stats_lock:
-                    stats.files_failed += 1
-                    stats.errors.append(error_msg)
-
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(_upload_task, f): f for f in files_to_upload}
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="upload") as pool:
+            futures = {pool.submit(_upload_task, f): f for f in files_to_upload}
             for future in as_completed(futures):
                 pass  # ошибки обрабатываются в _upload_task
 
@@ -617,11 +590,17 @@ def print_summary() -> None:
 
 def setup_logging(verbose: bool, log_file: str | None) -> None:
     """Настроить систему логирования."""
+    # На консоли без Unicode (cp1251) символы вроде "✓" ломают вывод:
+    # заменяем их вместо падения logging-а
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
     # Основной handler — stderr
     stderr_handler = logging.StreamHandler(sys.stderr)
     stderr_handler.setLevel(logging.INFO)
     stderr_fmt = logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(message)s",
+        "%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
         datefmt="%H:%M:%S",
     )
     stderr_handler.setFormatter(stderr_fmt)
@@ -641,7 +620,7 @@ def setup_logging(verbose: bool, log_file: str | None) -> None:
         file_handler = logging.FileHandler(log_file, encoding="utf-8")
         file_handler.setLevel(logging.DEBUG)
         file_fmt = logging.Formatter(
-            "%(asctime)s [%(levelname)s] %(name)s - %(funcName)s:%(lineno)d - %(message)s",
+            "%(asctime)s [%(levelname)s] [%(threadName)s] %(name)s - %(funcName)s:%(lineno)d - %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
         file_handler.setFormatter(file_fmt)
@@ -747,15 +726,29 @@ def main():
 
     # Начинаем синхронизацию
     try:
-        sync_folder(
-            local_dir,
-            args.disk_path,
-            token,
-            args.dry_run,
-            args.verbose,
-            args.threads,
-            args.force,
-        )
+        if args.dry_run:
+            sync_folder(
+                local_dir,
+                args.disk_path,
+                token,
+                args.dry_run,
+                args.verbose,
+                args.threads,
+                args.force,
+            )
+        else:
+            # Общий пул на всё дерево: загрузка из разных папок идёт параллельно
+            with ThreadPoolExecutor(max_workers=args.threads, thread_name_prefix="upload") as executor:
+                sync_folder(
+                    local_dir,
+                    args.disk_path,
+                    token,
+                    args.dry_run,
+                    args.verbose,
+                    args.threads,
+                    args.force,
+                    executor,
+                )
         print_summary()
 
         with stats_lock:

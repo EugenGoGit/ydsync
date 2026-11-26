@@ -296,6 +296,25 @@ def format_size(size_bytes: int) -> str:
     return f"{size_bytes:.1f} PB"
 
 
+def _download_task(args) -> None:
+    """Скачать один файл и восстановить дату модификации.
+
+    Выполняется в потоке пула; ошибки не прерывают синхронизацию.
+    """
+    download_link, local_file, token, origin_mtime, disk_file, name = args
+    try:
+        download_file(download_link, local_file, token, origin_mtime)
+        with stats_lock:
+            stats.files_downloaded += 1
+        logger.info("✓ Файл скачан: %s", name)
+    except Exception as exc:
+        error_msg = f"Ошибка скачивания {disk_file}: {exc}"
+        logger.error(error_msg, exc_info=True)
+        with stats_lock:
+            stats.files_failed += 1
+            stats.errors.append(error_msg)
+
+
 def sync_folder(
     disk_path: str,
     local_dir: Path,
@@ -304,9 +323,14 @@ def sync_folder(
     verbose: bool,
     max_workers: int = 4,
     force: bool = False,
-    parent_path: str = "",
+    executor: ThreadPoolExecutor | None = None,
 ) -> None:
-    """Рекурсивно синхронизировать папку с Яндекс Диском."""
+    """Рекурсивно синхронизировать папку с Яндекс Диском.
+
+    executor — общий пул потоков на всё дерево папок. Задачи на скачивание
+    отправляются в него по мере обнаружения файлов, поэтому скачивание из
+    разных папок идёт параллельно, без ожидания завершения подпапок.
+    """
     items = list_folder(disk_path, token)
 
     if not items:
@@ -350,7 +374,7 @@ def sync_folder(
                 set_local_mtime(str(local_sub), dir_mtime)
                 logger.debug("Восстановлена дата папки %s", local_sub)
 
-            sync_folder(disk_sub, local_sub, token, dry_run, verbose, max_workers, force, disk_sub)
+            sync_folder(disk_sub, local_sub, token, dry_run, verbose, max_workers, force, executor)
         else:
             disk_file = f"{disk_path}/{name}" if disk_path != "/" else f"/{name}"
             local_file = local_dir / name
@@ -426,6 +450,14 @@ def sync_folder(
             if need_download:
                 if dry_run:
                     logger.info("[DRY-RUN] would download: %s -> %s", disk_file, local_file)
+                elif executor is not None:
+                    # Общий пул: задачу отдаём сразу, не дожидаясь обхода подпапок
+                    download_link = get_download_link(disk_file, token)
+                    origin_mtime = resource_mtime(item)
+                    executor.submit(
+                        _download_task,
+                        (download_link, local_file, token, origin_mtime, disk_file, name),
+                    )
                 else:
                     try:
                         logger.info("Скачиваю файл: %s", name)
@@ -445,26 +477,13 @@ def sync_folder(
                 with stats_lock:
                     stats.files_skipped += 1
 
-    # Параллельное скачивание файлов
+    # Пул для текущей папки — только когда общий executor не передан
+    # (например, при одиночном вызове sync_folder без обхода дерева)
     if files_to_download and not dry_run:
         logger.info("Скачиваю %d файлов (%d потоков)...", len(files_to_download), max_workers)
 
-        def _download_task(args):
-            download_link, local_file, token, origin_mtime, disk_file, name = args
-            try:
-                download_file(download_link, local_file, token, origin_mtime)
-                with stats_lock:
-                    stats.files_downloaded += 1
-                logger.info("✓ Файл скачан: %s", name)
-            except Exception as exc:
-                error_msg = f"Ошибка скачивания {disk_file}: {exc}"
-                logger.error(error_msg, exc_info=True)
-                with stats_lock:
-                    stats.files_failed += 1
-                    stats.errors.append(error_msg)
-
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(_download_task, f): f for f in files_to_download}
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="download") as pool:
+            futures = {pool.submit(_download_task, f): f for f in files_to_download}
             for future in as_completed(futures):
                 pass  # ошибки обрабатываются в _download_task
 
@@ -545,11 +564,17 @@ def print_summary() -> None:
 
 def setup_logging(verbose: bool, log_file: str | None) -> None:
     """Настроить систему логирования."""
+    # На консоли без Unicode (cp1251) символы вроде "✓" ломают вывод:
+    # заменяем их вместо падения logging-а
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
     # Основной handler — stderr
     stderr_handler = logging.StreamHandler(sys.stderr)
     stderr_handler.setLevel(logging.INFO)
     stderr_fmt = logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(message)s",
+        "%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
         datefmt="%H:%M:%S",
     )
     stderr_handler.setFormatter(stderr_fmt)
@@ -569,7 +594,7 @@ def setup_logging(verbose: bool, log_file: str | None) -> None:
         file_handler = logging.FileHandler(log_file, encoding="utf-8")
         file_handler.setLevel(logging.DEBUG)
         file_fmt = logging.Formatter(
-            "%(asctime)s [%(levelname)s] %(name)s - %(funcName)s:%(lineno)d - %(message)s",
+            "%(asctime)s [%(levelname)s] [%(threadName)s] %(name)s - %(funcName)s:%(lineno)d - %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
         file_handler.setFormatter(file_fmt)

@@ -11,7 +11,6 @@
 """
 
 import argparse
-import datetime
 import logging
 import os
 import sys
@@ -22,6 +21,15 @@ import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from dataclasses import dataclass, field
+
+# Даём скрипту работать и как файлу из корня репо, и как модулю пакета
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from ydsync_common import (  # noqa: E402
+    mtime_matches,
+    resource_mtime,
+    set_local_mtime,
+)
 
 logger = logging.getLogger("ydsync")
 
@@ -148,7 +156,7 @@ def list_folder(path: str, token: str) -> list[dict]:
             token,
             params={
                 "path": path,
-                "fields": "name,type,_embedded.items",
+                "fields": "name,type,modified,size,custom_properties,_embedded.items",
                 "limit": BATCH_SIZE,
                 "offset": offset,
                 "sort": "name",
@@ -194,7 +202,7 @@ def get_download_link(path: str, token: str) -> str:
     return href
 
 
-def download_file(url: str, dest: Path, token: str, remote_mod: str | None = None) -> None:
+def download_file(url: str, dest: Path, token: str, origin_mtime: float | None = None) -> None:
     """Скачать файл по URL в указанное место."""
     req = urllib.request.Request(url, method="GET")
     req.add_header("Authorization", f"OAuth {token}")
@@ -247,16 +255,10 @@ def download_file(url: str, dest: Path, token: str, remote_mod: str | None = Non
         with stats_lock:
             stats.bytes_downloaded += total
 
-        # Сохраняем оригинальную дату модификации из API
-        if remote_mod:
-            try:
-                remote_mod_ts = datetime.datetime.fromisoformat(
-                    remote_mod.replace("Z", "+00:00")
-                ).timestamp()
-                os.utime(dest, (remote_mod_ts, remote_mod_ts))
-                logger.debug("Восстановлена дата файла %s: %s", dest, remote_mod)
-            except Exception as exc:
-                logger.warning("Не удалось восстановить дату для %s: %s", dest, exc)
+        # Восстанавливаем оригинальную дату модификации (origin_mtime или modified)
+        if origin_mtime is not None:
+            set_local_mtime(str(dest), origin_mtime)
+            logger.debug("Восстановлена дата файла %s", dest)
 
     except urllib.error.HTTPError as e:
         error_body = e.read().decode("utf-8", errors="replace")
@@ -343,16 +345,10 @@ def sync_folder(
                 logger.debug("Папка уже существует: %s", local_sub)
 
             # Восстанавливаем дату модификации папки
-            remote_mod_str = item.get("modified", "")
-            if remote_mod_str:
-                try:
-                    remote_mod_ts = datetime.datetime.fromisoformat(
-                        remote_mod_str.replace("Z", "+00:00")
-                    ).timestamp()
-                    os.utime(local_sub, (remote_mod_ts, remote_mod_ts))
-                    logger.debug("Восстановлена дата папки %s: %s", local_sub, remote_mod_str)
-                except Exception as exc:
-                    logger.warning("Не удалось восстановить дату для папки %s: %s", local_sub, exc)
+            dir_mtime = resource_mtime(item)
+            if dir_mtime is not None:
+                set_local_mtime(str(local_sub), dir_mtime)
+                logger.debug("Восстановлена дата папки %s", local_sub)
 
             sync_folder(disk_sub, local_sub, token, dry_run, verbose, max_workers, force, disk_sub)
         else:
@@ -369,13 +365,10 @@ def sync_folder(
                     remote_size = item.get("size", 0)
                     # Сравниваем размер и модификацию
                     local_mod = local_file.stat().st_mtime
-                    remote_mod_str = item.get("modified", "")
-                    if remote_mod_str:
-                        remote_mod = datetime.datetime.fromisoformat(
-                            remote_mod_str.replace("Z", "+00:00")
-                        ).timestamp()
+                    remote_mod = resource_mtime(item)
+                    if remote_mod is not None:
                         size_match = local_size == remote_size
-                        mod_match = abs(local_mod - remote_mod) < 1
+                        mod_match = mtime_matches(local_mod, remote_mod)
 
                         if force:
                             # С --force: перезаписываем, если не совпадает размер ИЛИ дата
@@ -383,17 +376,16 @@ def sync_folder(
                                 need_download = False
                                 skip_reason = "файл актуален (размер и дата совпадают)"
                                 logger.debug(
-                                    "Пропускаю %s: %s (локально: %d байт, %s; удалённо: %d байт, %s)",
+                                    "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
                                     name, skip_reason,
-                                    local_size, local_mod,
-                                    remote_size, remote_mod_str,
+                                    local_size, remote_size,
                                 )
                             else:
                                 logger.debug(
                                     "Файл %s требует обновления: %s",
                                     name,
                                     f"размер: локально={local_size}, удалённо={remote_size}; "
-                                    f"модификация: локально={local_mod}, удалённо={remote_mod_str}",
+                                    f"модификация: локально={local_mod}, удалённо={remote_mod}",
                                 )
                         else:
                             # Без --force: сначала проверяем равенство, потом новее/старше
@@ -401,10 +393,9 @@ def sync_folder(
                                 need_download = False
                                 skip_reason = "файл актуален (размер и дата совпадают)"
                                 logger.debug(
-                                    "Пропускаю %s: %s (локально: %d байт, %s; удалённо: %d байт, %s)",
+                                    "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
                                     name, skip_reason,
-                                    local_size, local_mod,
-                                    remote_size, remote_mod_str,
+                                    local_size, remote_size,
                                 )
                             elif local_mod >= remote_mod:
                                 need_download = False
@@ -412,10 +403,9 @@ def sync_folder(
                                 with stats_lock:
                                     stats.newer_files.append(name)
                                 logger.debug(
-                                    "Пропускаю %s: %s (локально: %d байт, %s; удалённо: %d байт, %s)",
+                                    "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
                                     name, skip_reason,
-                                    local_size, local_mod,
-                                    remote_size, remote_mod_str,
+                                    local_size, remote_size,
                                 )
                             else:
                                 logger.debug(
@@ -440,9 +430,9 @@ def sync_folder(
                     try:
                         logger.info("Скачиваю файл: %s", name)
                         download_link = get_download_link(disk_file, token)
-                        remote_mod_str = item.get("modified", "")
+                        origin_mtime = resource_mtime(item)
                         files_to_download.append(
-                            (download_link, local_file, token, remote_mod_str, disk_file, name)
+                            (download_link, local_file, token, origin_mtime, disk_file, name)
                         )
                     except Exception as exc:
                         error_msg = f"Ошибка получения ссылки {disk_file}: {exc}"
@@ -460,9 +450,9 @@ def sync_folder(
         logger.info("Скачиваю %d файлов (%d потоков)...", len(files_to_download), max_workers)
 
         def _download_task(args):
-            download_link, local_file, token, remote_mod_str, disk_file, name = args
+            download_link, local_file, token, origin_mtime, disk_file, name = args
             try:
-                download_file(download_link, local_file, token, remote_mod_str)
+                download_file(download_link, local_file, token, origin_mtime)
                 with stats_lock:
                     stats.files_downloaded += 1
                 logger.info("✓ Файл скачан: %s", name)

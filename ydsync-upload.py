@@ -11,7 +11,6 @@
 """
 
 import argparse
-import datetime
 import logging
 import os
 import sys
@@ -22,6 +21,15 @@ import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from dataclasses import dataclass, field
+
+# Даём скрипту работать и как файлу из корня репо, и как модулю пакета
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from ydsync_common import (  # noqa: E402
+    mtime_matches,
+    remember_remote_mtime,
+    resource_mtime,
+)
 
 logger = logging.getLogger("ydsync")
 
@@ -148,7 +156,7 @@ def list_folder(path: str, token: str) -> list[dict]:
             token,
             params={
                 "path": path,
-                "fields": "name,type,_embedded.items",
+                "fields": "name,type,modified,size,custom_properties,_embedded.items",
                 "limit": BATCH_SIZE,
                 "offset": offset,
                 "sort": "name",
@@ -411,13 +419,10 @@ def sync_folder(
                     remote_size = remote_item.get("size", 0)
                     # Сравниваем размер и модификацию
                     local_mod = local_file.stat().st_mtime
-                    remote_mod_str = remote_item.get("modified", "")
-                    if remote_mod_str:
-                        remote_mod = datetime.datetime.fromisoformat(
-                            remote_mod_str.replace("Z", "+00:00")
-                        ).timestamp()
+                    remote_mod = resource_mtime(remote_item)
+                    if remote_mod is not None:
                         size_match = local_size == remote_size
-                        mod_match = abs(local_mod - remote_mod) < 1
+                        mod_match = mtime_matches(local_mod, remote_mod)
 
                         if force:
                             # С --force: перезаписываем всегда
@@ -428,10 +433,9 @@ def sync_folder(
                                 need_upload = False
                                 skip_reason = "файл актуален (размер и дата совпадают)"
                                 logger.debug(
-                                    "Пропускаю %s: %s (локально: %d байт, %s; удалённо: %d байт, %s)",
+                                    "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
                                     name, skip_reason,
-                                    local_size, local_mod,
-                                    remote_size, remote_mod_str,
+                                    local_size, remote_size,
                                 )
                             elif remote_mod >= local_mod:
                                 need_upload = False
@@ -439,10 +443,9 @@ def sync_folder(
                                 with stats_lock:
                                     stats.newer_files.append(name)
                                 logger.debug(
-                                    "Пропускаю %s: %s (локально: %d байт, %s; удалённо: %d байт, %s)",
+                                    "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
                                     name, skip_reason,
-                                    local_size, local_mod,
-                                    remote_size, remote_mod_str,
+                                    local_size, remote_size,
                                 )
                             else:
                                 logger.debug(
@@ -490,6 +493,9 @@ def sync_folder(
             upload_link, local_file, token, disk_file, name = args
             try:
                 upload_file_streaming(upload_link, local_file, token)
+                # Сохраняем оригинальную дату в custom_properties файла в облаке
+                mtime = local_file.stat().st_mtime
+                remember_remote_mtime(token, disk_file, mtime)
                 with stats_lock:
                     stats.files_uploaded += 1
                 logger.info("✓ Файл загружен: %s", name)

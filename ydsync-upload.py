@@ -436,8 +436,20 @@ def sync_folder(
                         mod_match = mtime_matches(local_mod, remote_mod)
 
                         if force:
-                            # С --force: перезаписываем всегда
-                            pass  # need_upload = True
+                            # С --force: пропускаем, если удалённый равен по размеру и дате
+                            if size_match and mod_match:
+                                need_upload = False
+                                skip_reason = "файл актуален (размер и дата совпадают)"
+                                logger.debug(
+                                    "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
+                                    name, skip_reason,
+                                    local_size, remote_size,
+                                )
+                            else:
+                                logger.debug(
+                                    "Файл %s требует обновления: не соответствует размер или дата",
+                                    name,
+                                )
                         else:
                             # Без --force: пропускаем, если удалённый файл новее или равен
                             if size_match and mod_match:

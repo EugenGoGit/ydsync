@@ -9,20 +9,20 @@
 
 ```
 ydsync/
-├── ydsync-checkout.py   # Скачивание: Яндекс.Диск → локальная папка
-├── ydsync-upload.py     # Загрузка: локальная папка → Яндекс.Диск
 ├── src/
-│   └── ydsync_common.py # Общий модуль: даты модификации, api_request с JSON-телом
+│   ├── ydsync-checkout.py   # Скачивание: Яндекс.Диск → локальная папка
+│   ├── ydsync-upload.py     # Загрузка: локальная папка → Яндекс.Диск
+│   └── ydsync_common.py     # Общий модуль: даты модификации, api_request с JSON-телом
 ├── README.md            # Документация по использованию
 ├── AGENTS.md            # Правила разработки (этот файл)
-└── .gigacode/skills/    # Скиллы (документация API)
+└── .agents/skills/    # Скиллы (документация API)
 ```
 
 ### Общие принципы
 
 - **Только стандартная библиотека** — никаких внешних зависимостей (`pip install` не требуется)
 - **Два симметричных скрипта** — checkout (download) и upload, с одинаковым набором опций
-- **Общий код — в `src/ydsync_common.py`** — оба скрипта добавляют `src/` в `sys.path` и импортируют общие функции оттуда; не дублировать их в скриптах
+- **Общий код — в `src/ydsync_common.py`** — оба скрипта лежат в `src/` рядом с ним и импортируют общие функции оттуда; не дублировать их в скриптах
 - **Модульная структура** — функции разбиты по логическим блокам, а не свалены в `main()`
 - **Thread-safe статистика** — все мутации `stats` происходят через `threading.Lock()`
 - **Полные пути в статистике** — в списках «новее» и «сирот» указывать полный путь к файлу (локальный или на Диске), а не только имя
@@ -137,12 +137,12 @@ REST API Диска не позволяет задать `modified` напрям
 
 ```powershell
 # Проверка синтаксиса
-python -m py_compile ydsync-checkout.py
-python -m py_compile ydsync-upload.py
+python -m py_compile src/ydsync-checkout.py
+python -m py_compile src/ydsync-upload.py
 
 # Запуск с помощью
-python ydsync-checkout.py --help
-python ydsync-upload.py --help
+python src/ydsync-checkout.py --help
+python src/ydsync-upload.py --help
 
 # Разделение команд в PowerShell
 command1 ; command2

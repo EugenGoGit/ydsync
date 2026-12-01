@@ -1,13 +1,13 @@
 """
-Скрипт для синхронизации содержимого Яндекс Диска с локальной папкой.
+Скрипт для синхронизации локальной папки с Яндекс Диском.
 
 Использование:
-    python ydsync-checkout.py <yandex_disk_path> <local_directory> [options]
+    python ydsync-upload.py <local_directory> <yandex_disk_path> [options]
 
 Примеры:
-    python ydsync-checkout.py / ./backup --token YOUR_OAUTH_TOKEN
-    python ydsync-checkout.py /folder/subfolder ./backup --token-file token.txt
-    python ydsync-checkout.py / ./backup --dry-run --verbose
+    python ydsync-upload.py ./backup / --token YOUR_OAUTH_TOKEN
+    python ydsync-upload.py ./backup /folder/subfolder --token-file token.txt
+    python ydsync-upload.py ./backup / --dry-run --verbose
 """
 
 import argparse
@@ -22,13 +22,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from dataclasses import dataclass, field
 
-# Даём скрипту работать и как файлу из корня репо, и как модулю пакета
-sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
-
 from ydsync_common import (  # noqa: E402
     mtime_matches,
+    remember_remote_mtime,
     resource_mtime,
-    set_local_mtime,
 )
 
 logger = logging.getLogger("ydsync")
@@ -41,11 +38,11 @@ BATCH_SIZE = 100  # максимальное количество элемент
 @dataclass
 class SyncStats:
     """Статистика синхронизации."""
-    files_downloaded: int = 0
+    files_uploaded: int = 0
     files_skipped: int = 0
     files_failed: int = 0
     dirs_created: int = 0
-    bytes_downloaded: int = 0
+    bytes_uploaded: int = 0
     errors: list = field(default_factory=list)
     orphaned_files: list[str] = field(default_factory=list)
     newer_files: list[str] = field(default_factory=list)
@@ -185,106 +182,104 @@ def list_folder(path: str, token: str) -> list[dict]:
     return items
 
 
-def get_download_link(path: str, token: str) -> str:
-    """Получить ссылку для скачивания файла."""
-    logger.info("Получаю ссылку для скачивания: %s", path)
+def get_upload_link(path: str, token: str, content_length: int,
+                    content_type: str = "application/octet-stream") -> str:
+    """Получить ссылку для загрузки файла."""
+    logger.info("Получаю ссылку для загрузки: %s", path)
+    params = {
+        "path": path,
+        "fields": "href,method",
+        "content_length": content_length,
+        "content_type": content_type,
+    }
     resp = api_request(
         "GET",
-        "/resources/download",
+        "/resources/upload",
         token,
-        params={"path": path, "fields": "href,method"},
+        params=params,
     )
     href = resp.get("href", "")
     if not href:
-        logger.error("Ссылка для скачивания пуста для файла: %s", path)
-        raise RuntimeError(f"Пустая ссылка для скачивания: {path}")
-    logger.debug("Получена ссылка для скачивания: %s", href[:100] + "...")
+        logger.error("Ссылка для загрузки пуста для файла: %s", path)
+        raise RuntimeError(f"Пустая ссылка для загрузки: {path}")
+    logger.debug("Получена ссылка для загрузки: %s", href[:100] + "...")
     return href
 
 
-def download_file(url: str, dest: Path, token: str, origin_mtime: float | None = None) -> None:
-    """Скачать файл по URL в указанное место."""
-    req = urllib.request.Request(url, method="GET")
+def upload_file_streaming(url: str, local_file: Path, token: str,
+                          progress_cb=None) -> None:
+    """Загрузить файл по URL потоково, не читая его целиком в память.
+
+    progress_cb — необязательный колбэк (sent_bytes, total_bytes), вызывается
+    примерно каждые 10 МБ. Использует wrapper над файловым объектом, чтобы
+    urllib передавал данные с диска по частям (реальный streaming).
+    """
+
+    class _FileReader:
+        """Обёртка, отдающая файл по частям и считающая отправленные байты."""
+
+        def __init__(self, path: Path):
+            self._f = open(path, "rb")
+            self.total = os.fstat(self._f.fileno()).st_size
+            self.sent = 0
+
+        def read(self, size: int = -1) -> bytes:
+            chunk = self._f.read(size)
+            self.sent += len(chunk)
+            if progress_cb is not None:
+                try:
+                    progress_cb(self.sent, self.total)
+                except Exception:
+                    pass  # прогресс не должен ломать загрузку
+            return chunk
+
+        def __len__(self) -> int:
+            return self.total
+
+        def close(self) -> None:
+            self._f.close()
+
+    reader = _FileReader(local_file)
+    req = urllib.request.Request(url, method="PUT", data=reader)
     req.add_header("Authorization", f"OAuth {token}")
-
-    # Создаём родительские директории
-    dest.parent.mkdir(parents=True, exist_ok=True)
-
-    chunk_size = 1024 * 1024  # 1 МБ
-    total = 0
-    content_length = None
+    req.add_header("Content-Length", str(reader.total))
 
     try:
         with urllib.request.urlopen(req) as resp:
-            content_length = resp.headers.get("Content-Length")
-            if content_length:
-                content_length = int(content_length)
-                logger.debug(
-                    "Начинаю скачивание %s: %s (%s байт)",
-                    dest.name, url[:80], content_length,
-                )
-            else:
-                logger.debug(
-                    "Начинаю скачивание %s: %s (размер неизвестен)",
-                    dest.name, url[:80],
-                )
-
-            with open(dest, "wb") as f:
-                while True:
-                    chunk = resp.read(chunk_size)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    total += len(chunk)
-
-                    # Вывожу прогресс для больших файлов
-                    if content_length and total % (chunk_size * 10) == 0:
-                        pct = (total / content_length) * 100
-                        logger.debug(
-                            "  Прогресс %s: %s / %s (%.1f%%)",
-                            dest.name,
-                            format_size(total),
-                            format_size(content_length),
-                            pct,
-                        )
-
-        logger.info(
-            "Файл сохранён: %s (%s)",
-            dest, format_size(total),
-        )
+            logger.info(
+                "Файл загружен: %s (%s)",
+                local_file, format_size(reader.total),
+            )
         with stats_lock:
-            stats.bytes_downloaded += total
-
-        # Восстанавливаем оригинальную дату модификации (origin_mtime или modified)
-        if origin_mtime is not None:
-            set_local_mtime(str(dest), origin_mtime)
-            logger.debug("Восстановлена дата файла %s", dest)
+            stats.bytes_uploaded += reader.total
 
     except urllib.error.HTTPError as e:
         error_body = e.read().decode("utf-8", errors="replace")
         logger.error(
-            "Ошибка HTTP %d при скачивании %s: %s\n  URL: %s\n  Ответ: %s",
-            e.code, dest, e.reason, url, error_body,
+            "Ошибка HTTP %d при загрузке %s: %s\n  URL: %s\n  Ответ: %s",
+            e.code, local_file, e.reason, url, error_body,
         )
         raise RuntimeError(
-            f"Ошибка скачивания {dest}: HTTP {e.code} - {e.reason}"
+            f"Ошибка загрузки {local_file}: HTTP {e.code} - {e.reason}"
         ) from e
     except urllib.error.URLError as e:
         logger.error(
-            "Ошибка сети при скачивании %s: %s\n  URL: %s",
-            dest, e.reason, url,
+            "Ошибка сети при загрузке %s: %s\n  URL: %s",
+            local_file, e.reason, url,
         )
         raise RuntimeError(
-            f"Ошибка сети при скачивании {dest}: {e.reason}"
+            f"Ошибка сети при загрузке {local_file}: {e.reason}"
         ) from e
     except OSError as e:
         logger.error(
-            "Ошибка записи файла %s: %s\n  Код ошибки: %s",
-            dest, e.strerror, e.errno,
+            "Ошибка чтения файла %s: %s\n  Код ошибки: %s",
+            local_file, e.strerror, e.errno,
         )
         raise RuntimeError(
-            f"Ошибка записи файла {dest}: {e.strerror} (errno={e.errno})"
+            f"Ошибка чтения файла {local_file}: {e.strerror} (errno={e.errno})"
         ) from e
+    finally:
+        reader.close()
 
 
 def format_size(size_bytes: int) -> str:
@@ -296,19 +291,64 @@ def format_size(size_bytes: int) -> str:
     return f"{size_bytes:.1f} PB"
 
 
-def _download_task(args) -> None:
-    """Скачать один файл и восстановить дату модификации.
+def ensure_remote_dir(path: str, token: str) -> None:
+    """Создать удалённую папку, если её нет."""
+    try:
+        api_request(
+            "GET",
+            "/resources",
+            token,
+            params={"path": path, "fields": "type"},
+        )
+        logger.debug("Папка уже существует: %s", path)
+    except RuntimeError:
+        logger.debug("Создаю папку: %s", path)
+        api_request(
+            "PUT",
+            "/resources",
+            token,
+            params={"path": path, "type": "dir"},
+        )
+        with stats_lock:
+            stats.dirs_created += 1
+        logger.info("Создана папка: %s", path)
+
+
+def delete_remote_file(path: str, token: str) -> None:
+    """Удалить файл на Диске (по умолчанию попадает в корзину).
+
+    Используется перед перезаписью в режиме --force: загрузка на свежую
+    позицию проходит без конфликта, а custom_properties не наследуются
+    от старого файла.
+    """
+    api_request("DELETE", "/resources", token, params={"path": path})
+    logger.debug("Удалён облачный файл: %s", path)
+
+
+def _upload_task(args) -> None:
+    """Загрузить один файл: удалить старую версию (при --force), получить
+    ссылку, передать файл потоково и сохранить дату в custom_properties.
 
     Выполняется в потоке пула; ошибки не прерывают синхронизацию.
     """
-    download_link, local_file, token, origin_mtime, disk_file, name = args
+    local_file, token, disk_file, name, file_size, exists_remotely, force = args
     try:
-        download_file(download_link, local_file, token, origin_mtime)
+        # С --force: сначала удаляем облачный файл, чтобы загрузка
+        # шла на чистую позицию (без наследования custom_properties)
+        if force and exists_remotely:
+            logger.info("Удаляю старую версию: %s", disk_file)
+            delete_remote_file(disk_file, token)
+        logger.info("Подготавливаю к загрузке: %s", name)
+        upload_link = get_upload_link(disk_file, token, file_size)
+        upload_file_streaming(upload_link, local_file, token)
+        # Сохраняем оригинальную дату в custom_properties файла в облаке
+        mtime = local_file.stat().st_mtime
+        remember_remote_mtime(token, disk_file, mtime)
         with stats_lock:
-            stats.files_downloaded += 1
-        logger.info("✓ Файл скачан: %s", name)
+            stats.files_uploaded += 1
+        logger.info("✓ Файл загружен: %s", name)
     except Exception as exc:
-        error_msg = f"Ошибка скачивания {disk_file}: {exc}"
+        error_msg = f"Ошибка загрузки {disk_file}: {exc}"
         logger.error(error_msg, exc_info=True)
         with stats_lock:
             stats.files_failed += 1
@@ -316,8 +356,8 @@ def _download_task(args) -> None:
 
 
 def sync_folder(
-    disk_path: str,
     local_dir: Path,
+    disk_path: str,
     token: str,
     dry_run: bool,
     verbose: bool,
@@ -325,79 +365,71 @@ def sync_folder(
     force: bool = False,
     executor: ThreadPoolExecutor | None = None,
 ) -> None:
-    """Рекурсивно синхронизировать папку с Яндекс Диском.
+    """Рекурсивно синхронизировать локальную папку с Яндекс Диском.
 
-    executor — общий пул потоков на всё дерево папок. Задачи на скачивание
-    отправляются в него по мере обнаружения файлов, поэтому скачивание из
+    executor — общий пул потоков на всё дерево папок. Задачи на загрузку
+    отправляются в него по мере обнаружения файлов, поэтому загрузка из
     разных папок идёт параллельно, без ожидания завершения подпапок.
     """
-    items = list_folder(disk_path, token)
+    remote_items = list_folder(disk_path, token)
+    remote_map = {item["name"]: item for item in remote_items}
 
-    if not items:
-        logger.info("Папка пуста: %s", disk_path)
+    # Получаем список локальных файлов и папок
+    try:
+        local_items = sorted(local_dir.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError as e:
+        logger.error("Не удалось прочитать локальную папку %s: %s", local_dir, e)
         return
 
-    logger.info("Обрабатываю %d элементов в %s", len(items), disk_path)
+    if not local_items and not remote_items:
+        logger.info("Папки пусты: %s", disk_path)
+        return
 
-    files_to_download = []
+    logger.info("Обрабатываю %d локальных элементов в %s", len(local_items), disk_path)
 
-    for item in items:
-        name = item["name"]
-        item_type = item["type"]
-        is_dir = item["type"] == "dir"
+    files_to_upload = []
+
+    for local_item in local_items:
+        name = local_item.name
+        is_dir = local_item.is_dir()
 
         if is_dir:
-            disk_sub = f"{disk_path}/{name}" if disk_path != "/" else f"/{name}"
+            # Рекурсивная обработка подпапки
             local_sub = local_dir / name
+            disk_sub = f"{disk_path}/{name}" if disk_path != "/" else f"/{name}"
 
             logger.info("Обработка папки: %s", name)
 
-            if not local_sub.exists():
-                if dry_run:
-                    logger.info("[DRY-RUN] would create directory: %s", local_sub)
-                else:
-                    try:
-                        local_sub.mkdir(parents=True, exist_ok=True)
-                        stats.dirs_created += 1
-                        logger.debug("Создана папка: %s", local_sub)
-                    except OSError as e:
-                        error_msg = f"Ошибка создания папки {local_sub}: {e.strerror} (errno={e.errno})"
-                        logger.error(error_msg)
-                        stats.files_failed += 1
-                        stats.errors.append(error_msg)
+            if dry_run:
+                logger.info("[DRY-RUN] would ensure directory exists: %s", disk_sub)
             else:
-                logger.debug("Папка уже существует: %s", local_sub)
+                ensure_remote_dir(disk_sub, token)
 
-            # Восстанавливаем дату модификации папки
-            dir_mtime = resource_mtime(item)
-            if dir_mtime is not None:
-                set_local_mtime(str(local_sub), dir_mtime)
-                logger.debug("Восстановлена дата папки %s", local_sub)
-
-            sync_folder(disk_sub, local_sub, token, dry_run, verbose, max_workers, force, executor)
+            sync_folder(local_sub, disk_sub, token, dry_run, verbose, max_workers, force, executor)
         else:
             disk_file = f"{disk_path}/{name}" if disk_path != "/" else f"/{name}"
-            local_file = local_dir / name
+            local_file = local_item
 
-            # Проверяем, нужно ли скачивать
-            need_download = True
+            # Проверяем, нужно ли загружать
+            need_upload = True
             skip_reason = ""
 
-            if local_file.exists() and not dry_run:
+            if name in remote_map:
+                remote_item = remote_map[name]
                 try:
                     local_size = local_file.stat().st_size
-                    remote_size = item.get("size", 0)
+                    remote_size = remote_item.get("size", 0)
                     # Сравниваем размер и модификацию
                     local_mod = local_file.stat().st_mtime
-                    remote_mod = resource_mtime(item)
+                    remote_mod = resource_mtime(remote_item)
                     if remote_mod is not None:
                         size_match = local_size == remote_size
                         mod_match = mtime_matches(local_mod, remote_mod)
 
                         if force:
-                            # С --force: перезаписываем, если не совпадает размер ИЛИ дата
+                            # С --force: пропускаем, если удалённый равен по размеру и дате
                             if size_match and mod_match:
-                                need_download = False
+                                need_upload = False
                                 skip_reason = "файл актуален (размер и дата совпадают)"
                                 logger.debug(
                                     "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
@@ -406,26 +438,24 @@ def sync_folder(
                                 )
                             else:
                                 logger.debug(
-                                    "Файл %s требует обновления: %s",
+                                    "Файл %s требует обновления: не соответствует размер или дата",
                                     name,
-                                    f"размер: локально={local_size}, удалённо={remote_size}; "
-                                    f"модификация: локально={local_mod}, удалённо={remote_mod}",
                                 )
                         else:
-                            # Без --force: сначала проверяем равенство, потом новее/старше
+                            # Без --force: пропускаем, если удалённый файл новее или равен
                             if size_match and mod_match:
-                                need_download = False
+                                need_upload = False
                                 skip_reason = "файл актуален (размер и дата совпадают)"
                                 logger.debug(
                                     "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
                                     name, skip_reason,
                                     local_size, remote_size,
                                 )
-                            elif local_mod >= remote_mod:
-                                need_download = False
-                                skip_reason = "локальный файл новее облачного"
+                            elif remote_mod >= local_mod:
+                                need_upload = False
+                                skip_reason = "удалённый файл новее или равен локальному"
                                 with stats_lock:
-                                    stats.newer_files.append(str(local_file))
+                                    stats.newer_files.append(disk_file)
                                 logger.debug(
                                     "Пропускаю %s: %s (локально: %d байт; удалённо: %d байт)",
                                     name, skip_reason,
@@ -433,45 +463,37 @@ def sync_folder(
                                 )
                             else:
                                 logger.debug(
-                                    "Файл %s требует обновления: локальный старше",
+                                    "Файл %s требует обновления: локальный новее",
                                     name,
                                 )
                     else:
                         logger.warning(
-                            "Удалённый файл %s не имеет даты модификации, скачиваю заново",
+                            "Удалённый файл %s не имеет даты модификации, загружаю заново",
                             disk_file,
                         )
                 except OSError as e:
                     logger.warning(
-                        "Не удалось проверить локальный файл %s: %s, скачиваю заново",
+                        "Не удалось проверить локальный файл %s: %s, загружаю заново",
                         local_file, e,
                     )
 
-            if need_download:
+            if need_upload:
                 if dry_run:
-                    logger.info("[DRY-RUN] would download: %s -> %s", disk_file, local_file)
+                    logger.info("[DRY-RUN] would upload: %s -> %s", local_file, disk_file)
                 elif executor is not None:
                     # Общий пул: задачу отдаём сразу, не дожидаясь обхода подпапок
-                    download_link = get_download_link(disk_file, token)
-                    origin_mtime = resource_mtime(item)
+                    file_size = local_file.stat().st_size
                     executor.submit(
-                        _download_task,
-                        (download_link, local_file, token, origin_mtime, disk_file, name),
+                        _upload_task,
+                        (local_file, token, disk_file, name, file_size,
+                         name in remote_map, force),
                     )
                 else:
-                    try:
-                        logger.info("Скачиваю файл: %s", name)
-                        download_link = get_download_link(disk_file, token)
-                        origin_mtime = resource_mtime(item)
-                        files_to_download.append(
-                            (download_link, local_file, token, origin_mtime, disk_file, name)
-                        )
-                    except Exception as exc:
-                        error_msg = f"Ошибка получения ссылки {disk_file}: {exc}"
-                        logger.error(error_msg, exc_info=True)
-                        with stats_lock:
-                            stats.files_failed += 1
-                            stats.errors.append(error_msg)
+                    file_size = local_file.stat().st_size
+                    files_to_upload.append(
+                        (local_file, token, disk_file, name, file_size,
+                         name in remote_map, force)
+                    )
             else:
                 logger.info("Пропускаю %s: %s", name, skip_reason)
                 with stats_lock:
@@ -479,47 +501,48 @@ def sync_folder(
 
     # Пул для текущей папки — только когда общий executor не передан
     # (например, при одиночном вызове sync_folder без обхода дерева)
-    if files_to_download and not dry_run:
-        logger.info("Скачиваю %d файлов (%d потоков)...", len(files_to_download), max_workers)
+    if files_to_upload and not dry_run:
+        logger.info("Загружаю %d файлов (%d потоков)...", len(files_to_upload), max_workers)
 
-        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="download") as pool:
-            futures = {pool.submit(_download_task, f): f for f in files_to_download}
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="upload") as pool:
+            futures = {pool.submit(_upload_task, f): f for f in files_to_upload}
             for future in as_completed(futures):
-                pass  # ошибки обрабатываются в _download_task
+                pass  # ошибки обрабатываются в _upload_task
 
-    # Собираем файлы, которые есть локально, но отсутствуют на ЯндексДиске
-    if not dry_run and local_dir.exists():
-        disk_names = {item["name"] for item in items}
-        try:
-            for local_item in sorted(local_dir.iterdir()):
-                if local_item.is_file() and local_item.name not in disk_names:
-                    rel_path = local_item.relative_to(local_dir)
-                    if force:
-                        try:
-                            logger.info("Удаляю сироту: %s", local_item)
-                            local_item.unlink()
-                            with stats_lock:
-                                stats.files_downloaded -= 1  # не считаем как скачанные
-                        except OSError as e:
-                            error_msg = f"Ошибка удаления {local_item}: {e.strerror}"
-                            logger.error(error_msg)
-                            with stats_lock:
-                                stats.errors.append(error_msg)
-                    else:
-                        stats.orphaned_files.append(str(local_item))
-                        logger.debug("Найден локальный файл без удалённого аналога: %s", rel_path)
-        except OSError as e:
-            logger.warning("Не удалось проверить локальную папку %s: %s", local_dir, e)
+    # Собираем файлы, которые есть на ЯндексДиске, но отсутствуют локально
+    if not dry_run:
+        local_names = {item.name for item in local_items}
+        for remote_name, remote_item in remote_map.items():
+            if remote_name not in local_names and remote_item["type"] != "dir":
+                disk_full = f"{disk_path}/{remote_name}" if disk_path != "/" else f"/{remote_name}"
+                remote_path = remote_item.get("_links", {}).get("self", "")
+                if force:
+                    try:
+                        logger.info("Удаляю сироту: %s", disk_full)
+                        api_request(
+                            "DELETE",
+                            "/resources",
+                            token,
+                            params={"path": disk_full, "force": "true"},
+                        )
+                    except Exception as e:
+                        error_msg = f"Ошибка удаления {remote_name}: {e}"
+                        logger.error(error_msg)
+                        with stats_lock:
+                            stats.errors.append(error_msg)
+                else:
+                    stats.orphaned_files.append(disk_full)
+                    logger.debug("Найден удалённый файл без локального аналога: %s", remote_name)
 
 
 def print_summary() -> None:
     """Вывести итоговую статистику синхронизации."""
     with stats_lock:
-        n_downloaded = stats.files_downloaded
+        n_uploaded = stats.files_uploaded
         n_skipped = stats.files_skipped
         n_failed = stats.files_failed
         n_dirs = stats.dirs_created
-        bytes_dl = stats.bytes_downloaded
+        bytes_up = stats.bytes_uploaded
         orphaned = list(stats.orphaned_files)
         newer = list(stats.newer_files)
         errors = list(stats.errors)
@@ -528,22 +551,22 @@ def print_summary() -> None:
     print("=" * 60)
     print("ИТОГИ СИНХРОНИЗАЦИИ")
     print("=" * 60)
-    print(f"  Файлов скачано:     {n_downloaded}")
+    print(f"  Файлов загружено:    {n_uploaded}")
     print(f"  Файлов пропущено:   {n_skipped}")
-    print(f"  Ошибок скачивания:  {n_failed}")
+    print(f"  Ошибок загрузки:    {n_failed}")
     print(f"  Папок создано:      {n_dirs}")
-    print(f"  Объём данных:       {format_size(bytes_dl)}")
+    print(f"  Объём данных:       {format_size(bytes_up)}")
     print("=" * 60)
 
     if orphaned:
-        print(f"\nЛокальные файлы без удалённых аналогов ({len(orphaned)}):")
+        print(f"\nУдалённые файлы без локальных аналогов ({len(orphaned)}):")
         print("-" * 60)
         for orphan in orphaned:
             print(f"  {orphan}")
         print("-" * 60)
 
     if newer:
-        print(f"\nЛокальные файлы новее облачных ({len(newer)}) — пропущены:")
+        print(f"\nУдалённые файлы новее локальных ({len(newer)}) — пропущены:")
         print("-" * 60)
         for f in newer:
             print(f"  {f}")
@@ -606,23 +629,23 @@ def setup_logging(verbose: bool, log_file: str | None) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Скачать содержимое Яндекс Диска в локальную папку",
+        description="Загрузить содержимое локальной папки на Яндекс Диск",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Примеры:
-  %(prog)s / ./backup --token YOUR_TOKEN
-  %(prog)s /folder ./backup --token-file token.txt
-  %(prog)s / ./backup --dry-run --verbose
-  %(prog)s / ./backup --log-file sync.log
+  %(prog)s ./backup / --token YOUR_TOKEN
+  %(prog)s ./backup /folder --token-file token.txt
+  %(prog)s ./backup / --dry-run --verbose
+  %(prog)s ./backup / --log-file sync.log
         """,
+    )
+    parser.add_argument(
+        "local_dir",
+        help="Локальная папка с файлами для загрузки",
     )
     parser.add_argument(
         "disk_path",
         help="Путь на Яндекс Диске (например, / или /folder/subfolder)",
-    )
-    parser.add_argument(
-        "local_dir",
-        help="Локальная папка для сохранения файлов",
     )
     parser.add_argument(
         "--token",
@@ -635,7 +658,7 @@ def main():
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Показать, что будет сделано, без скачивания",
+        help="Показать, что будет сделано, без загрузки",
     )
     parser.add_argument(
         "--verbose", "-v",
@@ -650,12 +673,12 @@ def main():
         "--threads",
         type=int,
         default=4,
-        help="Количество потоков для параллельного скачивания (по умолчанию: 4)",
+        help="Количество потоков для параллельной загрузки (по умолчанию: 4)",
     )
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Удалить локальные файлы, отсутствующие на Яндекс.Диске",
+        help="Перезаписать файлы на Яндекс.Диске и удалить файлы, отсутствующие локально",
     )
 
     args = parser.parse_args()
@@ -664,16 +687,16 @@ def main():
     setup_logging(args.verbose, args.log_file)
 
     logger.info("=" * 60)
-    logger.info("ydsync запущен")
+    logger.info("ydsync-upload запущен")
     logger.info("=" * 60)
     logger.info("Параметры:")
-    logger.info("  Яндекс Диск:   %s", args.disk_path)
-    logger.info("  Локальная папка: %s", args.local_dir)
-    logger.info("  Режим:         %s", "DRY-RUN" if args.dry_run else "SYNC")
-    logger.info("  Подробный:     %s", args.verbose)
-    logger.info("  Файл логов:    %s", args.log_file or "(нет)")
-    logger.info("  Потоков:       %s", args.threads)
-    logger.info("  Force:         %s", args.force)
+    logger.info("  Локальная папка:   %s", args.local_dir)
+    logger.info("  Яндекс Диск:       %s", args.disk_path)
+    logger.info("  Режим:             %s", "DRY-RUN" if args.dry_run else "SYNC")
+    logger.info("  Подробный:         %s", args.verbose)
+    logger.info("  Файл логов:        %s", args.log_file or "(нет)")
+    logger.info("  Потоков:           %s", args.threads)
+    logger.info("  Force:             %s", args.force)
 
     # Получаем токен
     try:
@@ -683,30 +706,46 @@ def main():
         logger.error("Ошибка загрузки токена: %s", exc)
         sys.exit(1)
 
-    # Создаём локальную директорию
+    # Проверяем локальную директорию
     local_dir = Path(args.local_dir)
-    if not args.dry_run:
-        try:
-            local_dir.mkdir(parents=True, exist_ok=True)
-            logger.debug("Локальная папка готова: %s", local_dir)
-        except OSError as e:
-            logger.error(
-                "Не удалось создать локальную папку %s: %s (errno=%s)",
-                local_dir, e.strerror, e.errno,
-            )
-            sys.exit(1)
+    if not local_dir.exists():
+        logger.error("Локальная папка не найдена: %s", local_dir)
+        sys.exit(1)
+    if not local_dir.is_dir():
+        logger.error("Указан не каталог: %s", local_dir)
+        sys.exit(1)
+
+    # Проверяем, что папка не пуста
+    if not any(local_dir.iterdir()):
+        logger.warning("Локальная папка пуста: %s", local_dir)
+        print_summary()
+        return
 
     # Начинаем синхронизацию
     try:
-        sync_folder(
-            args.disk_path,
-            local_dir,
-            token,
-            args.dry_run,
-            args.verbose,
-            args.threads,
-            args.force,
-        )
+        if args.dry_run:
+            sync_folder(
+                local_dir,
+                args.disk_path,
+                token,
+                args.dry_run,
+                args.verbose,
+                args.threads,
+                args.force,
+            )
+        else:
+            # Общий пул на всё дерево: загрузка из разных папок идёт параллельно
+            with ThreadPoolExecutor(max_workers=args.threads, thread_name_prefix="upload") as executor:
+                sync_folder(
+                    local_dir,
+                    args.disk_path,
+                    token,
+                    args.dry_run,
+                    args.verbose,
+                    args.threads,
+                    args.force,
+                    executor,
+                )
         print_summary()
 
         with stats_lock:

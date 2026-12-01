@@ -1,0 +1,13 @@
+services:
+  opencode:
+    build: .
+    command: serve --hostname 0.0.0.0
+    ports:
+      - "4096:4096"
+    volumes:
+      - ../.agents/skills/:/project/.agents/skills/
+      - ../src/:/project/src/
+      - ../README.md:/project/README.md
+      - ../AGENTS.md:/project/AGENTS.md
+#      - ./opencode.json:/project/.opencode/opencode.json
+    env_file: .env
